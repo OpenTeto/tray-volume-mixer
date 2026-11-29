@@ -4,10 +4,34 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    En,
+    Tr,
+}
+
+impl Language {
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::En => "EN",
+            Language::Tr => "TR",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Language::En => Language::Tr,
+            Language::Tr => Language::En,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HotkeyStatusSnapshot {
     pub registered_count: usize,
-    /// Key format: "{exe_lower}|{action_code}" -> error message
+    /// Key format: "{exe_lower}|{action_code}" -> conflict error code
     pub errors: HashMap<String, String>,
 }
 
@@ -100,6 +124,8 @@ impl AppBinding {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub language: Language,
     pub step_percent: u8,
     pub apps: Vec<AppBinding>,
 }
@@ -107,6 +133,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: Language::En,
             step_percent: 5,
             apps: Vec::new(),
         }

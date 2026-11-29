@@ -14,8 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_HOTKEY,
 };
 
-use crate::audio::AudioController;
-use crate::config::{AppConfig, Hotkey, HotkeyStatusSnapshot};
+use crate::audio::{AudioController, SYSTEM_SOUNDS_KEY};
+use crate::config::{AppConfig, Hotkey, HotkeyStatusSnapshot, Language};
+use crate::i18n;
 use crate::osd::{OsdData, OsdOverlay};
 
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 10;
@@ -51,6 +52,7 @@ struct DesiredBinding {
 
 #[derive(Default)]
 struct SharedHotkeyState {
+    language: Language,
     step_percent: u8,
     suspended: bool,
     desired: Vec<DesiredBinding>,
@@ -69,6 +71,7 @@ impl HotkeyManager {
         initial_config: &AppConfig,
     ) -> Self {
         let state = Arc::new(Mutex::new(SharedHotkeyState {
+            language: initial_config.language,
             step_percent: initial_config.step_percent,
             suspended: false,
             desired: build_desired(initial_config),
@@ -91,6 +94,7 @@ impl HotkeyManager {
 
     pub fn sync_config(&self, config: &AppConfig) {
         if let Ok(mut st) = self.state.lock() {
+            st.language = config.language;
             st.step_percent = config.step_percent;
             st.desired = build_desired(config);
         }
@@ -208,10 +212,7 @@ fn reload_registrations(
             }
             Err(_) => {
                 let key = slot_status_key(&binding.exe_name, binding.action);
-                errors.insert(
-                    key,
-                    "Bu kısayol başka bir uygulama tarafından kullanılıyor".to_string(),
-                );
+                errors.insert(key, "conflict".to_string());
             }
         }
     }
@@ -277,11 +278,20 @@ fn hotkey_thread_loop(
                     if let Ok(Some(res)) = result
                         && let Some(ref overlay) = osd
                     {
+                        let lang = state.lock().map(|st| st.language).unwrap_or_default();
+                        let s = i18n::strings(lang);
+                        let display_name = if binding.exe_name.eq_ignore_ascii_case(SYSTEM_SOUNDS_KEY)
+                        {
+                            s.system_sounds.to_string()
+                        } else {
+                            res.display_name
+                        };
                         overlay.show(OsdData {
-                            display_name: res.display_name,
+                            display_name,
                             exe_path: res.exe_path,
                             volume: res.new_volume,
                             muted: res.muted,
+                            muted_label: s.muted.to_string(),
                         });
                     }
                 }

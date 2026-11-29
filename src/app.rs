@@ -6,6 +6,7 @@ use crate::audio::{AudioAppSession, AudioController, SYSTEM_SOUNDS_KEY, pretty_n
 use crate::config::{AppConfig, Hotkey, HotkeyStatusSnapshot};
 use crate::daemon::{WM_DAEMON_RELOAD_CONFIG, WM_DAEMON_SUSPEND_HOTKEYS, notify_daemon};
 use crate::hotkeys::{HotkeyAction, capture_hotkey_from_egui, slot_status_key};
+use crate::i18n;
 
 // Pure neutral monochrome dark palette (no blue tints, no neon)
 const BG_CANVAS: Color32 = Color32::from_rgb(20, 20, 22);
@@ -61,6 +62,16 @@ impl MixerApp {
         app
     }
 
+    fn localized_app_name(&self, exe_name: &str, fallback: &str) -> String {
+        if exe_name.eq_ignore_ascii_case(SYSTEM_SOUNDS_KEY) {
+            i18n::strings(self.config.language)
+                .system_sounds
+                .to_string()
+        } else {
+            fallback.to_string()
+        }
+    }
+
     fn refresh_sessions(&mut self) {
         self.last_refresh = Instant::now();
         self.hotkey_status = HotkeyStatusSnapshot::load();
@@ -98,6 +109,7 @@ impl MixerApp {
     }
 
     fn assign_hotkey(&mut self, target: RecordingTarget, hotkey: Hotkey) {
+        let s = i18n::strings(self.config.language);
         let combo_label = hotkey.display_string();
         self.config.clear_duplicate_hotkey(&hotkey);
 
@@ -111,9 +123,9 @@ impl MixerApp {
         }
 
         let action_label = match target.action {
-            HotkeyAction::VolumeDown => "Azalt",
-            HotkeyAction::VolumeUp => "Artır",
-            HotkeyAction::ToggleMute => "Mute",
+            HotkeyAction::VolumeDown => s.down,
+            HotkeyAction::VolumeUp => s.up,
+            HotkeyAction::ToggleMute => s.mute,
         };
         self.status_message = format!("{} · {action_label}: {combo_label}", target.display_name);
         self.status_is_error = false;
@@ -149,7 +161,7 @@ impl MixerApp {
                 self.config.remove_binding(exe_name);
             }
         }
-        self.status_message = "Kısayol temizlendi".to_string();
+        self.status_message = i18n::strings(self.config.language).cleared.to_string();
         self.status_is_error = false;
         self.save_and_sync();
     }
@@ -171,7 +183,7 @@ impl MixerApp {
             {
                 if key == egui::Key::Escape {
                     self.stop_recording();
-                    self.status_message = "İptal edildi".to_string();
+                    self.status_message = i18n::strings(self.config.language).cancelled.to_string();
                     self.status_is_error = false;
                     return;
                 }
@@ -196,16 +208,19 @@ impl MixerApp {
         } else {
             format!("{raw}.exe")
         };
-        let display_name = pretty_name_from_exe(&exe_name);
+        let display_name = self.localized_app_name(&exe_name, &pretty_name_from_exe(&exe_name));
         self.config
             .get_or_insert_binding_mut(&exe_name, &display_name);
         self.manual_exe_input.clear();
-        self.status_message = format!("{display_name} eklendi");
+        let suffix = i18n::strings(self.config.language).added_suffix;
+        self.status_message = format!("{display_name} {suffix}");
         self.status_is_error = false;
         self.save_and_sync();
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
+        let s = i18n::strings(self.config.language);
+
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Volume Mixer")
@@ -222,11 +237,30 @@ impl MixerApp {
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(5))
                 .min_size(Vec2::new(28.0, 26.0));
-                if ui.add(refresh_btn).on_hover_text("Yenile").clicked() {
+                if ui.add(refresh_btn).on_hover_text(s.refresh).clicked() {
                     self.refresh_sessions();
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+
+                // Minimalist EN / TR language toggle
+                let lang_btn = egui::Button::new(
+                    RichText::new(self.config.language.code())
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
+                )
+                .fill(BG_CONTROL)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(32.0, 26.0));
+                if ui.add(lang_btn).clicked() {
+                    self.config.language = self.config.language.toggle();
+                    self.status_message.clear();
+                    self.status_is_error = false;
+                    self.save_and_sync();
+                }
+
+                ui.add_space(4.0);
 
                 egui::Frame::new()
                     .fill(BG_SURFACE)
@@ -245,7 +279,7 @@ impl MixerApp {
                                 self.save_and_sync();
                             }
                             ui.label(
-                                RichText::new(format!("%{}", self.config.step_percent))
+                                RichText::new(format!("{}%", self.config.step_percent))
                                     .size(12.0)
                                     .color(TEXT_PRIMARY),
                             );
@@ -257,7 +291,7 @@ impl MixerApp {
                                 self.config.step_percent -= 1;
                                 self.save_and_sync();
                             }
-                            ui.label(RichText::new("Adım").size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(s.step).size(11.5).color(TEXT_MUTED));
                         });
                     });
             });
@@ -272,17 +306,18 @@ impl MixerApp {
         action: HotkeyAction,
         current: Option<Hotkey>,
     ) {
+        let s = i18n::strings(self.config.language);
         let is_recording = self.recording.as_ref().is_some_and(|r| {
             r.exe_name.eq_ignore_ascii_case(exe_name) && r.action == action
         });
 
         let status_key = slot_status_key(exe_name, action);
-        let slot_error = self.hotkey_status.errors.get(&status_key).cloned();
+        let has_conflict = self.hotkey_status.errors.contains_key(&status_key);
 
         let label = match action {
-            HotkeyAction::VolumeDown => "Azalt",
-            HotkeyAction::VolumeUp => "Artır",
-            HotkeyAction::ToggleMute => "Mute",
+            HotkeyAction::VolumeDown => s.down,
+            HotkeyAction::VolumeUp => s.up,
+            HotkeyAction::ToggleMute => s.mute,
         };
 
         ui.vertical(|ui| {
@@ -293,34 +328,28 @@ impl MixerApp {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (btn_text, fill, border_color, text_color) = if is_recording {
                     (
-                        "Tuşa bas...".to_string(),
+                        s.press_key.to_string(),
                         BG_CONTROL_HOVER,
                         ACCENT_WHITE,
                         TEXT_PRIMARY,
                     )
                 } else if let Some(ref hk) = current {
-                    let has_err = slot_error.is_some();
                     (
                         hk.display_string(),
                         BG_CONTROL,
-                        if has_err {
+                        if has_conflict {
                             ACCENT_MUTED_RED
                         } else {
                             BORDER_SUBTLE
                         },
-                        if has_err {
+                        if has_conflict {
                             ACCENT_MUTED_RED
                         } else {
                             TEXT_PRIMARY
                         },
                     )
                 } else {
-                    (
-                        "—".to_string(),
-                        BG_CANVAS,
-                        BORDER_SUBTLE,
-                        TEXT_MUTED,
-                    )
+                    ("—".to_string(), BG_CANVAS, BORDER_SUBTLE, TEXT_MUTED)
                 };
 
                 let btn_width = if current.is_some() && !is_recording {
@@ -355,20 +384,26 @@ impl MixerApp {
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .corner_radius(CornerRadius::same(5))
                     .min_size(Vec2::new(24.0, 26.0));
-                    if ui.add(clear_btn).on_hover_text("Temizle").clicked() {
+                    if ui.add(clear_btn).on_hover_text(s.clear).clicked() {
                         self.clear_hotkey(exe_name, action);
                     }
                 }
             });
 
-            if let Some(err) = slot_error {
-                ui.label(RichText::new(err).size(10.0).color(ACCENT_MUTED_RED));
+            if has_conflict {
+                ui.label(
+                    RichText::new(s.hotkey_conflict)
+                        .size(10.0)
+                        .color(ACCENT_MUTED_RED),
+                );
             }
         });
     }
 
     fn render_active_session_card(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let s = i18n::strings(self.config.language);
         let session = self.sessions[idx].clone();
+        let display_name = self.localized_app_name(&session.exe_name, &session.display_name);
         let binding = self.config.get_binding(&session.exe_name).cloned();
         let vol_down = binding.as_ref().and_then(|b| b.vol_down.clone());
         let vol_up = binding.as_ref().and_then(|b| b.vol_up.clone());
@@ -380,10 +415,9 @@ impl MixerApp {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                // Row 1: App name + Mute toggle
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(&session.display_name)
+                        RichText::new(&display_name)
                             .size(13.5)
                             .strong()
                             .color(TEXT_PRIMARY),
@@ -399,9 +433,9 @@ impl MixerApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (mute_label, mute_text, mute_border) = if session.muted {
-                            ("Sessiz", ACCENT_MUTED_RED, ACCENT_MUTED_RED)
+                            (s.muted, ACCENT_MUTED_RED, ACCENT_MUTED_RED)
                         } else {
-                            ("Mute", TEXT_SECONDARY, BORDER_SUBTLE)
+                            (s.mute, TEXT_SECONDARY, BORDER_SUBTLE)
                         };
                         let mute_btn = egui::Button::new(
                             RichText::new(mute_label).size(11.0).color(mute_text),
@@ -421,7 +455,6 @@ impl MixerApp {
 
                 ui.add_space(5.0);
 
-                // Row 2: Clean flat volume slider + %
                 ui.horizontal(|ui| {
                     let mut pct = (session.volume * 100.0).round() as u32;
                     let slider_width = (ui.available_width() - 44.0).max(160.0);
@@ -438,7 +471,7 @@ impl MixerApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("%{pct}"))
+                            RichText::new(format!("{pct}%"))
                                 .size(12.0)
                                 .color(if session.muted {
                                     TEXT_MUTED
@@ -451,26 +484,25 @@ impl MixerApp {
 
                 ui.add_space(6.0);
 
-                // Row 3: 3 minimal shortcut slots
                 ui.columns(3, |cols| {
                     self.render_shortcut_slot(
                         &mut cols[0],
                         &session.exe_name,
-                        &session.display_name,
+                        &display_name,
                         HotkeyAction::VolumeDown,
                         vol_down,
                     );
                     self.render_shortcut_slot(
                         &mut cols[1],
                         &session.exe_name,
-                        &session.display_name,
+                        &display_name,
                         HotkeyAction::VolumeUp,
                         vol_up,
                     );
                     self.render_shortcut_slot(
                         &mut cols[2],
                         &session.exe_name,
-                        &session.display_name,
+                        &display_name,
                         HotkeyAction::ToggleMute,
                         vol_mute,
                     );
@@ -479,9 +511,11 @@ impl MixerApp {
     }
 
     fn render_inactive_saved_card(&mut self, ui: &mut egui::Ui, exe_name: String) {
+        let s = i18n::strings(self.config.language);
         let Some(binding) = self.config.get_binding(&exe_name).cloned() else {
             return;
         };
+        let display_name = self.localized_app_name(&binding.exe_name, &binding.display_name);
 
         egui::Frame::new()
             .fill(Color32::from_rgb(23, 23, 26))
@@ -491,7 +525,7 @@ impl MixerApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(&binding.display_name)
+                        RichText::new(&display_name)
                             .size(13.0)
                             .color(TEXT_SECONDARY),
                     );
@@ -505,14 +539,14 @@ impl MixerApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let del_btn = egui::Button::new(
-                            RichText::new("Sil").size(11.0).color(TEXT_MUTED),
+                            RichText::new(s.remove).size(11.0).color(TEXT_MUTED),
                         )
                         .fill(BG_CONTROL)
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(4));
                         if ui.add(del_btn).clicked() {
                             self.config.remove_binding(&binding.exe_name);
-                            self.status_message = format!("{} silindi", binding.display_name);
+                            self.status_message = format!("{display_name} {}", s.removed_suffix);
                             self.status_is_error = false;
                             self.save_and_sync();
                         }
@@ -525,21 +559,21 @@ impl MixerApp {
                     self.render_shortcut_slot(
                         &mut cols[0],
                         &binding.exe_name,
-                        &binding.display_name,
+                        &display_name,
                         HotkeyAction::VolumeDown,
                         binding.vol_down,
                     );
                     self.render_shortcut_slot(
                         &mut cols[1],
                         &binding.exe_name,
-                        &binding.display_name,
+                        &display_name,
                         HotkeyAction::VolumeUp,
                         binding.vol_up,
                     );
                     self.render_shortcut_slot(
                         &mut cols[2],
                         &binding.exe_name,
-                        &binding.display_name,
+                        &display_name,
                         HotkeyAction::ToggleMute,
                         binding.mute,
                     );
@@ -557,7 +591,8 @@ impl eframe::App for MixerApp {
         }
         ctx.request_repaint_after(Duration::from_secs(2));
 
-        // Minimal top header
+        let s = i18n::strings(self.config.language);
+
         egui::TopBottomPanel::top("header_panel")
             .frame(
                 egui::Frame::new()
@@ -568,7 +603,6 @@ impl eframe::App for MixerApp {
                 self.render_header(ui);
             });
 
-        // Minimal bottom bar: manual exe add + quiet status
         egui::TopBottomPanel::bottom("footer_panel")
             .frame(
                 egui::Frame::new()
@@ -579,14 +613,14 @@ impl eframe::App for MixerApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let edit = egui::TextEdit::singleline(&mut self.manual_exe_input)
-                        .hint_text("Uygulama ekle (ör: spotify.exe)")
+                        .hint_text(s.add_app_hint)
                         .desired_width(195.0);
                     let resp = ui.add(edit);
                     let enter_pressed =
                         resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                     let add_btn = egui::Button::new(
-                        RichText::new("Ekle").size(11.5).color(TEXT_PRIMARY),
+                        RichText::new(s.add).size(11.5).color(TEXT_PRIMARY),
                     )
                     .fill(BG_CONTROL)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -599,7 +633,10 @@ impl eframe::App for MixerApp {
                         let right_text = if !self.status_message.is_empty() {
                             self.status_message.clone()
                         } else {
-                            format!("{} kısayol aktif", self.hotkey_status.registered_count)
+                            format!(
+                                "{} {}",
+                                self.hotkey_status.registered_count, s.active_hotkeys_suffix
+                            )
                         };
                         let color = if self.status_is_error {
                             ACCENT_MUTED_RED
@@ -611,7 +648,6 @@ impl eframe::App for MixerApp {
                 });
             });
 
-        // Main scrollable list
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -626,13 +662,13 @@ impl eframe::App for MixerApp {
                             ui.add_space(24.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("Aktif ses uygulaması yok.")
+                                    RichText::new(s.no_active_apps)
                                         .size(13.0)
                                         .color(TEXT_SECONDARY),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Bir uygulama ses çaldığında burada görünür.")
+                                    RichText::new(s.no_active_apps_hint)
                                         .size(11.5)
                                         .color(TEXT_MUTED),
                                 );
@@ -660,7 +696,7 @@ impl eframe::App for MixerApp {
                         if !inactive_exes.is_empty() {
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new("Kapalı")
+                                RichText::new(s.inactive_section)
                                     .size(11.0)
                                     .color(TEXT_MUTED),
                             );

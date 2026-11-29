@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod daemon;
 mod hotkeys;
+mod i18n;
 mod icon;
 mod osd;
 

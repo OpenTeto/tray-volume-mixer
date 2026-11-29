@@ -21,6 +21,7 @@ use windows::core::w;
 use crate::audio::AudioController;
 use crate::config::AppConfig;
 use crate::hotkeys::HotkeyManager;
+use crate::i18n;
 use crate::icon::create_win32_hicon;
 use crate::osd::OsdOverlay;
 
@@ -262,9 +263,35 @@ unsafe fn show_context_menu(hwnd: HWND) {
         return;
     };
 
-    let _ = unsafe { AppendMenuW(hmenu, MF_STRING, MENU_ID_OPEN_UI, w!("Ayarları Aç")) };
+    let s = i18n::strings(AppConfig::load().language);
+    let open_wide: Vec<u16> = s
+        .tray_open_settings
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let quit_wide: Vec<u16> = s
+        .tray_quit
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let _ = unsafe {
+        AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_ID_OPEN_UI,
+            windows::core::PCWSTR(open_wide.as_ptr()),
+        )
+    };
     let _ = unsafe { AppendMenuW(hmenu, MF_SEPARATOR, 0, None) };
-    let _ = unsafe { AppendMenuW(hmenu, MF_STRING, MENU_ID_QUIT, w!("Çıkış")) };
+    let _ = unsafe {
+        AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_ID_QUIT,
+            windows::core::PCWSTR(quit_wide.as_ptr()),
+        )
+    };
 
     let mut pt = POINT::default();
     let _ = unsafe { GetCursorPos(&mut pt) };

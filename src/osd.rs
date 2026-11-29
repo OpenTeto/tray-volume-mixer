@@ -50,6 +50,7 @@ pub struct OsdData {
     pub exe_path: Option<String>,
     pub volume: f32,
     pub muted: bool,
+    pub muted_label: String,
 }
 
 #[derive(Clone)]
@@ -450,9 +451,9 @@ unsafe fn paint_osd(hdc: windows::Win32::Graphics::Gdi::HDC, state: &mut OsdWind
     unsafe { SelectObject(mem_dc, val_font.into()) };
     let pct = (data.volume * 100.0).round().clamp(0.0, 100.0) as u32;
     let (val_text, val_color) = if data.muted {
-        ("Sessiz".to_string(), rgb(180, 110, 110))
+        (data.muted_label.clone(), rgb(180, 110, 110))
     } else {
-        (format!("%{pct}"), rgb(200, 200, 206))
+        (format!("{pct}%"), rgb(200, 200, 206))
     };
     unsafe { SetTextColor(mem_dc, val_color) };
     let mut val_wide: Vec<u16> = val_text.encode_utf16().collect();

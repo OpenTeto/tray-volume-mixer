@@ -1,25 +1,46 @@
 # Tray Volume Mixer
 
-Windows sistem tepsisinde (System Tray) çalışan, her uygulama için ayrı ayrı **Ses Azalt / Ses Artır / Sessize Al (Mute)** global kısayolları atayabildiğin ultra hafif Rust ses karıştırıcısı.
+An ultra-lightweight Windows system tray volume mixer written in Rust. Assign dedicated global shortcuts (**Volume Down**, **Volume Up**, and **Mute**) to any individual application.
 
-## Özellikler
+## Features
 
-- **Uygulama Bazlı WASAPI Ses Kontrolü:** Windows Core Audio API ile Spotify, Discord, Chrome, oyunlar vb. her uygulamanın sesini ayrı ayrı yönetir (aynı uygulamanın birden fazla oturumunu birlikte kontrol eder).
-- **Uygulama Başına 3 Global Kısayol:** Her uygulama için **Ses Azalt**, **Ses Artır** ve **Mute (Sessize Al)** kısayolu (Numpad tuşları dahil) atanabilir.
-- **Logaritmik (Algısal) Ses Eğrisi:** İnsan kulağına uygun `^2.2` algısal eğri ile düşük seslerde ince, yüksek seslerde dengeli geçiş sağlar.
-- **Minimalist Köşe OSD:** Kısayolla ses değiştiğinde sağ alt köşede uygulamanın kendi simgesiyle küçük (`196×44 px`) bir ses barı çıkıp yumuşakça kaybolur; oyun veya tam ekran uygulamalarda odağı çalmaz.
-- **Ultra Hafif Mimari (~2 MB RAM, %0 CPU):** Arka planda sadece saf Win32 tepsi daemon'u çalışır; minimalist koyu `egui` ayar penceresi yalnızca tepsi ikonuna tıklandığında açılır ve kapatıldığında belleği tamamen serbest bırakır.
-- **Otomatik Kayıt:** Ayarlar `%APPDATA%\tray-volume-mixer\config.json` dosyasında saklanır; kapalı uygulamalar için de önceden kısayol eklenebilir.
+- **Per-Application WASAPI Control:** Independently adjusts the volume and mute state of any running application (Spotify, Discord, Chrome, games, System Sounds, etc.) using Windows Core Audio API. Multiple audio sessions from the same executable are controlled together.
+- **3 Global Shortcuts per App:** Bind separate **Down**, **Up**, and **Mute** shortcuts per application (supports modifiers, function keys, arrow keys, and Numpad keys).
+- **Logarithmic (Perceptual) Volume Curve:** Maps UI and hotkey percentages through a `^2.2` audio taper curve so volume steps sound even to human ears — fine control at low volumes (`0%–20%`) and balanced steps up to `100%`.
+- **Minimalist Corner OSD:** Displays a compact (`196×44 px`), non-focus-stealing, click-through overlay in the bottom-right corner with the target app's real icon whenever its volume or mute state changes via hotkey, then fades out smoothly.
+- **Ultra-Low Resource Footprint:** Runs in the background as a pure Win32 tray daemon with **0.0% CPU** and **~2 MB private RAM** (no GPU/OpenGL driver kept loaded). The minimalist monochrome settings window spawns on demand when you click the tray icon and releases all memory when closed.
+- **Bilingual UI (EN / TR):** Switch between English and Turkish directly from the header bar — updates the settings window, tray menu, and OSD immediately.
+- **Persistent Config:** Saved automatically to `%APPDATA%\tray-volume-mixer\config.json`, including pre-configured bindings for apps that aren't currently running.
 
-## Derleme ve Kurulum
+## Resource Usage (Tray Background Daemon)
+
+| Metric | Measurement |
+|---|---|
+| Idle CPU | **0.00%** |
+| Private RAM | **~2.0 MB** |
+| Working Set | **~9.7 MB** |
+| Binary Size | **~4.4 MB** |
+
+## Build & Install
+
+Requires Rust (`1.85+` / Edition 2024) on Windows.
 
 ```powershell
-# Release derleme (konsol penceresi olmadan)
+# Build release binary (no console window)
 cargo build --release
 
-# Yerel kurulum + Windows Start Menü kısayolu
+# Install to %LOCALAPPDATA%\TrayVolumeMixer and add a Start Menu shortcut
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Kurulumdan sonra Başlat Menüsü'nden **Tray Volume Mixer** diye aratıp doğrudan açabilirsin.
-Arka planda pencere açmadan başlatmak için `--tray-only` parametresi kullanılabilir.
+After installation, open **Start Menu** and search for **Tray Volume Mixer**.
+
+### CLI Flags
+
+- `TrayVolumeMixer.exe` — Starts the tray daemon (or reuses the running one) and opens the settings window.
+- `TrayVolumeMixer.exe --tray-only` — Starts silently in the system tray without opening the settings window (ideal for Windows startup).
+- `TrayVolumeMixer.exe --ui` — Opens or focuses the settings window.
+
+## License
+
+MIT
