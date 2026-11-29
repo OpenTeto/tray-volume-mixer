@@ -1,0 +1,669 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
+
+use windows::Win32::Foundation::{CloseHandle, S_OK};
+use windows::Win32::Media::Audio::{
+    AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eMultimedia,
+    eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::core::{Interface, PWSTR};
+
+pub const SYSTEM_SOUNDS_KEY: &str = "__SYSTEM_SOUNDS__";
+
+/// Perceptual audio-taper exponent (~2.2 gives ~-13 dB at 50% and smooth low-volume steps).
+const VOLUME_CURVE_EXP: f32 = 2.2;
+
+/// Converts perceptual volume (0.0..=1.0) to linear WASAPI amplitude (0.0..=1.0).
+pub fn perceptual_to_linear(perceptual: f32) -> f32 {
+    let p = perceptual.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        0.0
+    } else if p >= 1.0 {
+        1.0
+    } else {
+        p.powf(VOLUME_CURVE_EXP)
+    }
+}
+
+/// Converts linear WASAPI amplitude (0.0..=1.0) to perceptual volume (0.0..=1.0).
+pub fn linear_to_perceptual(linear: f32) -> f32 {
+    let l = linear.clamp(0.0, 1.0);
+    if l <= 0.0 {
+        0.0
+    } else if l >= 1.0 {
+        1.0
+    } else {
+        l.powf(1.0 / VOLUME_CURVE_EXP)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioAppSession {
+    pub exe_name: String,
+    pub display_name: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub active: bool,
+    pub session_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct VolumeChangeResult {
+    pub exe_path: Option<String>,
+    pub display_name: String,
+    pub new_volume: f32,
+    pub muted: bool,
+}
+
+enum AudioCommand {
+    ListSessions {
+        reply: mpsc::Sender<Result<Vec<AudioAppSession>, String>>,
+    },
+    AdjustVolume {
+        exe_name: String,
+        delta: f32,
+        reply: mpsc::Sender<Result<Option<VolumeChangeResult>, String>>,
+    },
+    ToggleMute {
+        exe_name: String,
+        reply: mpsc::Sender<Result<Option<VolumeChangeResult>, String>>,
+    },
+    SetVolume {
+        exe_name: String,
+        volume: f32,
+        reply: mpsc::Sender<Result<bool, String>>,
+    },
+    SetMute {
+        exe_name: String,
+        muted: bool,
+        reply: mpsc::Sender<Result<bool, String>>,
+    },
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct AudioController {
+    tx: mpsc::Sender<AudioCommand>,
+}
+
+impl AudioController {
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<AudioCommand>();
+        thread::Builder::new()
+            .name("wasapi-audio-worker".into())
+            .spawn(move || audio_worker_loop(rx))
+            .expect("Failed to spawn WASAPI audio worker thread");
+        Self { tx }
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<AudioAppSession>, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(AudioCommand::ListSessions { reply: reply_tx })
+            .map_err(|_| "Audio worker kanalına ulaşılamadı".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Audio worker yanıt vermedi".to_string())?
+    }
+
+    pub fn adjust_volume(
+        &self,
+        exe_name: &str,
+        delta: f32,
+    ) -> Result<Option<VolumeChangeResult>, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(AudioCommand::AdjustVolume {
+                exe_name: exe_name.to_string(),
+                delta,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Audio worker kanalına ulaşılamadı".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Audio worker yanıt vermedi".to_string())?
+    }
+
+    pub fn toggle_mute(&self, exe_name: &str) -> Result<Option<VolumeChangeResult>, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(AudioCommand::ToggleMute {
+                exe_name: exe_name.to_string(),
+                reply: reply_tx,
+            })
+            .map_err(|_| "Audio worker kanalına ulaşılamadı".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Audio worker yanıt vermedi".to_string())?
+    }
+
+    pub fn set_volume(&self, exe_name: &str, volume: f32) -> Result<bool, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(AudioCommand::SetVolume {
+                exe_name: exe_name.to_string(),
+                volume: volume.clamp(0.0, 1.0),
+                reply: reply_tx,
+            })
+            .map_err(|_| "Audio worker kanalına ulaşılamadı".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Audio worker yanıt vermedi".to_string())?
+    }
+
+    pub fn set_mute(&self, exe_name: &str, muted: bool) -> Result<bool, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(AudioCommand::SetMute {
+                exe_name: exe_name.to_string(),
+                muted,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Audio worker kanalına ulaşılamadı".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Audio worker yanıt vermedi".to_string())?
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(AudioCommand::Shutdown);
+    }
+}
+
+fn audio_worker_loop(rx: mpsc::Receiver<AudioCommand>) {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            AudioCommand::ListSessions { reply } => {
+                let res = unsafe { list_audio_sessions_com() };
+                let _ = reply.send(res);
+            }
+            AudioCommand::AdjustVolume {
+                exe_name,
+                delta,
+                reply,
+            } => {
+                let res = unsafe { adjust_app_volume_com(&exe_name, delta) };
+                let _ = reply.send(res);
+            }
+            AudioCommand::ToggleMute { exe_name, reply } => {
+                let res = unsafe { toggle_app_mute_com(&exe_name) };
+                let _ = reply.send(res);
+            }
+            AudioCommand::SetVolume {
+                exe_name,
+                volume,
+                reply,
+            } => {
+                let res = unsafe { set_app_volume_com(&exe_name, volume) };
+                let _ = reply.send(res);
+            }
+            AudioCommand::SetMute {
+                exe_name,
+                muted,
+                reply,
+            } => {
+                let res = unsafe { set_app_mute_com(&exe_name, muted) };
+                let _ = reply.send(res);
+            }
+            AudioCommand::Shutdown => break,
+        }
+    }
+
+    if com_ok {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+unsafe fn get_session_manager() -> Result<IAudioSessionManager2, String> {
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|e| format!("IMMDeviceEnumerator oluşturulamadı: {e}"))?;
+
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+        .map_err(|e| format!("Varsayılan ses çıkışı bulunamadı: {e}"))?;
+
+    let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|e| format!("IAudioSessionManager2 açılamadı: {e}"))?;
+
+    Ok(manager)
+}
+
+unsafe fn resolve_session_identity(
+    control2: &IAudioSessionControl2,
+) -> (String, String, Option<String>) {
+    let is_system = unsafe { control2.IsSystemSoundsSession() == S_OK };
+    let pid = unsafe { control2.GetProcessId().unwrap_or(0) };
+
+    if is_system || pid == 0 {
+        return (
+            SYSTEM_SOUNDS_KEY.to_string(),
+            "Sistem Sesleri".to_string(),
+            None,
+        );
+    }
+
+    let (exe_from_pid, exe_path) = match query_process_exe_info(pid) {
+        Some((name, path)) => (Some(name), Some(path)),
+        None => (None, None),
+    };
+    let session_display = unsafe {
+        control2
+            .GetDisplayName()
+            .ok()
+            .and_then(|pwstr| pwstr_to_string_and_free(pwstr))
+    };
+
+    let exe_name = exe_from_pid
+        .or_else(|| {
+            unsafe { control2.GetSessionIdentifier().ok() }
+                .and_then(|pwstr| unsafe { pwstr_to_string_and_free(pwstr) })
+                .and_then(|id| extract_exe_from_session_id(&id))
+        })
+        .unwrap_or_else(|| format!("pid_{pid}.exe"));
+
+    let display_name = match session_display {
+        Some(name) if !name.trim().is_empty() && !name.trim().starts_with('@') => {
+            name.trim().to_string()
+        }
+        _ => pretty_name_from_exe(&exe_name),
+    };
+
+    (exe_name, display_name, exe_path)
+}
+
+unsafe fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
+    if pwstr.is_null() {
+        return None;
+    }
+    let result = unsafe { pwstr.to_string().ok() };
+    unsafe {
+        CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+    }
+    result
+}
+
+fn query_process_exe_info(pid: u32) -> Option<(String, String)> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+
+        if !ok || size == 0 {
+            return None;
+        }
+
+        let full_path = String::from_utf16_lossy(&buf[..size as usize]);
+        let file_name = Path::new(&full_path)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        Some((file_name, full_path))
+    }
+}
+
+fn extract_exe_from_session_id(session_id: &str) -> Option<String> {
+    // Typical format: {0.0.0.00000000}.{guid}|\Device\HarddiskVolume3\...\app.exe%b{guid}
+    let path_part = session_id.split('|').nth(1)?;
+    let before_percent = path_part.split('%').next()?;
+    let file_name = Path::new(before_percent).file_name()?.to_string_lossy();
+    if file_name.is_empty() {
+        None
+    } else {
+        Some(file_name.into_owned())
+    }
+}
+
+pub fn pretty_name_from_exe(exe_name: &str) -> String {
+    if exe_name.eq_ignore_ascii_case(SYSTEM_SOUNDS_KEY) {
+        return "Sistem Sesleri".to_string();
+    }
+    let stem = Path::new(exe_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| exe_name.to_string());
+
+    let mut chars = stem.chars();
+    match chars.next() {
+        None => exe_name.to_string(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
+    let manager = unsafe { get_session_manager()? };
+    let session_enum = unsafe { manager.GetSessionEnumerator() }
+        .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
+    let count = unsafe { session_enum.GetCount() }
+        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
+
+    let mut grouped: BTreeMap<String, AudioAppSession> = BTreeMap::new();
+
+    for i in 0..count {
+        let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(state) = (unsafe { control.GetState() }) else {
+            continue;
+        };
+        if state == AudioSessionStateExpired {
+            continue;
+        }
+
+        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() else {
+            continue;
+        };
+
+        let (exe_name, display_name, _) = unsafe { resolve_session_identity(&control2) };
+        let linear_vol = unsafe { simple_vol.GetMasterVolume().unwrap_or(1.0) }.clamp(0.0, 1.0);
+        let volume = linear_to_perceptual(linear_vol);
+        let muted = unsafe { simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
+        let is_active = state == AudioSessionStateActive;
+
+        let key = exe_name.to_ascii_lowercase();
+        grouped
+            .entry(key)
+            .and_modify(|entry| {
+                entry.session_count += 1;
+                if is_active && !entry.active {
+                    entry.active = true;
+                    entry.volume = volume;
+                    entry.muted = muted;
+                }
+            })
+            .or_insert(AudioAppSession {
+                exe_name,
+                display_name,
+                volume,
+                muted,
+                active: is_active,
+                session_count: 1,
+            });
+    }
+
+    let mut sessions: Vec<AudioAppSession> = grouped.into_values().collect();
+    sessions.sort_by(|a, b| {
+        let a_sys = a.exe_name == SYSTEM_SOUNDS_KEY;
+        let b_sys = b.exe_name == SYSTEM_SOUNDS_KEY;
+        a_sys
+            .cmp(&b_sys)
+            .then_with(|| b.active.cmp(&a.active))
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+    });
+
+    Ok(sessions)
+}
+
+unsafe fn adjust_app_volume_com(
+    target_exe: &str,
+    delta: f32,
+) -> Result<Option<VolumeChangeResult>, String> {
+    let manager = unsafe { get_session_manager()? };
+    let session_enum = unsafe { manager.GetSessionEnumerator() }
+        .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
+    let count = unsafe { session_enum.GetCount() }
+        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
+
+    let mut matched: Vec<(ISimpleAudioVolume, String, Option<String>)> = Vec::new();
+    let mut base_volume: Option<f32> = None;
+    let mut was_muted = false;
+
+    for i in 0..count {
+        let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(state) = (unsafe { control.GetState() }) else {
+            continue;
+        };
+        if state == AudioSessionStateExpired {
+            continue;
+        }
+        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let (exe_name, display_name, exe_path) = unsafe { resolve_session_identity(&control2) };
+        if !exe_name.eq_ignore_ascii_case(target_exe) {
+            continue;
+        }
+        let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() else {
+            continue;
+        };
+
+        if base_volume.is_none() || state == AudioSessionStateActive {
+            base_volume = Some(unsafe { simple_vol.GetMasterVolume().unwrap_or(1.0) });
+            was_muted = unsafe { simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
+        }
+        matched.push((simple_vol, display_name, exe_path));
+    }
+
+    if matched.is_empty() {
+        return Ok(None);
+    }
+
+    let current_linear = base_volume.unwrap_or(1.0).clamp(0.0, 1.0);
+    let current_perceptual = linear_to_perceptual(current_linear);
+    let new_perceptual = ((current_perceptual + delta) * 100.0)
+        .round()
+        .clamp(0.0, 100.0)
+        / 100.0;
+    let new_linear = perceptual_to_linear(new_perceptual);
+    let unmute = delta > 0.0 && was_muted;
+    let final_muted = if unmute { false } else { was_muted };
+
+    let display_name = matched[0].1.clone();
+    let exe_path = matched.iter().find_map(|(_, _, p)| p.clone());
+
+    for (simple_vol, _, _) in matched {
+        let _ = unsafe { simple_vol.SetMasterVolume(new_linear, std::ptr::null()) };
+        if unmute {
+            let _ = unsafe { simple_vol.SetMute(false, std::ptr::null()) };
+        }
+    }
+
+    Ok(Some(VolumeChangeResult {
+        exe_path,
+        display_name,
+        new_volume: new_perceptual,
+        muted: final_muted,
+    }))
+}
+
+unsafe fn toggle_app_mute_com(target_exe: &str) -> Result<Option<VolumeChangeResult>, String> {
+    let manager = unsafe { get_session_manager()? };
+    let session_enum = unsafe { manager.GetSessionEnumerator() }
+        .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
+    let count = unsafe { session_enum.GetCount() }
+        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
+
+    let mut matched: Vec<(ISimpleAudioVolume, String, Option<String>)> = Vec::new();
+    let mut base_volume: Option<f32> = None;
+    let mut was_muted = false;
+
+    for i in 0..count {
+        let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(state) = (unsafe { control.GetState() }) else {
+            continue;
+        };
+        if state == AudioSessionStateExpired {
+            continue;
+        }
+        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let (exe_name, display_name, exe_path) = unsafe { resolve_session_identity(&control2) };
+        if !exe_name.eq_ignore_ascii_case(target_exe) {
+            continue;
+        }
+        let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() else {
+            continue;
+        };
+
+        if base_volume.is_none() || state == AudioSessionStateActive {
+            base_volume = Some(unsafe { simple_vol.GetMasterVolume().unwrap_or(1.0) });
+            was_muted = unsafe { simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
+        }
+        matched.push((simple_vol, display_name, exe_path));
+    }
+
+    if matched.is_empty() {
+        return Ok(None);
+    }
+
+    let next_muted = !was_muted;
+    let linear_vol = base_volume.unwrap_or(1.0).clamp(0.0, 1.0);
+    let volume = linear_to_perceptual(linear_vol);
+    let display_name = matched[0].1.clone();
+    let exe_path = matched.iter().find_map(|(_, _, p)| p.clone());
+
+    for (simple_vol, _, _) in matched {
+        let _ = unsafe { simple_vol.SetMute(next_muted, std::ptr::null()) };
+    }
+
+    Ok(Some(VolumeChangeResult {
+        exe_path,
+        display_name,
+        new_volume: volume,
+        muted: next_muted,
+    }))
+}
+
+unsafe fn set_app_volume_com(target_exe: &str, volume: f32) -> Result<bool, String> {
+    let manager = unsafe { get_session_manager()? };
+    let session_enum = unsafe { manager.GetSessionEnumerator() }
+        .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
+    let count = unsafe { session_enum.GetCount() }
+        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
+
+    let mut updated = false;
+    let linear = perceptual_to_linear(volume);
+
+    for i in 0..count {
+        let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(state) = (unsafe { control.GetState() }) else {
+            continue;
+        };
+        if state == AudioSessionStateExpired {
+            continue;
+        }
+        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let (exe_name, _, _) = unsafe { resolve_session_identity(&control2) };
+        if !exe_name.eq_ignore_ascii_case(target_exe) {
+            continue;
+        }
+        if let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() {
+            let _ = unsafe { simple_vol.SetMasterVolume(linear, std::ptr::null()) };
+            updated = true;
+        }
+    }
+
+    Ok(updated)
+}
+
+unsafe fn set_app_mute_com(target_exe: &str, muted: bool) -> Result<bool, String> {
+    let manager = unsafe { get_session_manager()? };
+    let session_enum = unsafe { manager.GetSessionEnumerator() }
+        .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
+    let count = unsafe { session_enum.GetCount() }
+        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
+
+    let mut updated = false;
+
+    for i in 0..count {
+        let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(state) = (unsafe { control.GetState() }) else {
+            continue;
+        };
+        if state == AudioSessionStateExpired {
+            continue;
+        }
+        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let (exe_name, _, _) = unsafe { resolve_session_identity(&control2) };
+        if !exe_name.eq_ignore_ascii_case(target_exe) {
+            continue;
+        }
+        if let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() {
+            let _ = unsafe { simple_vol.SetMute(muted, std::ptr::null()) };
+            updated = true;
+        }
+    }
+
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pretty_name_formats_exe_names() {
+        assert_eq!(pretty_name_from_exe("spotify.exe"), "Spotify");
+        assert_eq!(pretty_name_from_exe("Discord.exe"), "Discord");
+        assert_eq!(pretty_name_from_exe(SYSTEM_SOUNDS_KEY), "Sistem Sesleri");
+    }
+
+    #[test]
+    fn perceptual_volume_curve_roundtrips_cleanly() {
+        assert_eq!(perceptual_to_linear(0.0), 0.0);
+        assert_eq!(perceptual_to_linear(1.0), 1.0);
+        // 50% perceptual should be significantly lower than 0.5 linear (~0.218)
+        let mid = perceptual_to_linear(0.5);
+        assert!(mid > 0.18 && mid < 0.26, "mid linear={mid}");
+        for pct in 0..=100 {
+            let p = pct as f32 / 100.0;
+            let back = linear_to_perceptual(perceptual_to_linear(p));
+            assert_eq!((back * 100.0).round() as i32, pct);
+        }
+    }
+
+    #[test]
+    fn wasapi_can_query_audio_sessions() {
+        let controller = AudioController::spawn();
+        let res = controller.list_sessions();
+        controller.shutdown();
+        // Should either return a session list or a clean error if no audio device is attached
+        if let Ok(sessions) = res {
+            for s in &sessions {
+                assert!(!s.exe_name.is_empty());
+                assert!((0.0..=1.0).contains(&s.volume));
+            }
+        }
+    }
+}
