@@ -3,6 +3,7 @@ name = "tray-volume-mixer"
 version = "0.1.0"
 edition = "2024"
 description = "Windows system tray per-application volume mixer with customizable global shortcuts"
+license = "MIT"
 
 [dependencies]
 eframe = "0.31"
