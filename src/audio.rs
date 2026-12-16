@@ -378,10 +378,13 @@ fn parent_process_map() -> HashMap<u32, u32> {
     parents
 }
 
-/// True when `pid` or one of its ancestors owns an Active audio session.
-/// Some apps (e.g. Apple Music with DRM playback) play audio from a helper process while the
-/// main process' session stays Inactive; inheriting the state keeps the card in the active list.
-fn pid_active_in_tree(pid: u32, active_pids: &HashSet<u32>, parents: &HashMap<u32, u32>) -> bool {
+/// True when `pid` shares a process tree (ancestor or descendant link) with any active session.
+/// Some apps (e.g. Apple Music with DRM playback) play audio from a helper process — often a
+/// child, sometimes a parent — while the main process' session stays Inactive; linking the
+/// ancestor/descendant pair keeps the card active without merging unrelated apps that merely
+/// share the same root (explorer.exe).
+fn pid_linked_to_active(pid: u32, active_pids: &HashSet<u32>, parents: &HashMap<u32, u32>) -> bool {
+    // An ancestor (or the pid itself) owns an Active session.
     let mut current = pid;
     for _ in 0..16 {
         if current == 0 {
@@ -393,6 +396,21 @@ fn pid_active_in_tree(pid: u32, active_pids: &HashSet<u32>, parents: &HashMap<u3
         match parents.get(&current) {
             Some(&parent) if parent != current => current = parent,
             _ => break,
+        }
+    }
+    // A descendant owns an Active session: walk each active pid up looking for `pid`.
+    for &active in active_pids {
+        let mut current = active;
+        for _ in 0..16 {
+            match parents.get(&current) {
+                Some(&parent) if parent != current && parent != 0 => {
+                    if parent == pid {
+                        return true;
+                    }
+                    current = parent;
+                }
+                _ => break,
+            }
         }
     }
     false
@@ -455,7 +473,8 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
         });
     }
 
-    // Map inactive sessions to Active when a process in the same tree is playing audio.
+    // Map inactive sessions to Active when a process in the SAME tree (ancestor or descendant,
+    // see pid_linked_to_active) is playing audio — e.g. Apple Music's DRM helper process.
     let parents = if raw.iter().any(|r| !r.active) {
         parent_process_map()
     } else {
@@ -466,7 +485,7 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
 
     for session in raw {
         let is_active = session.active
-            || (session.pid != 0 && pid_active_in_tree(session.pid, &active_pids, &parents));
+            || (session.pid != 0 && pid_linked_to_active(session.pid, &active_pids, &parents));
         let key = session.exe_name.to_ascii_lowercase();
         grouped
             .entry(key)
