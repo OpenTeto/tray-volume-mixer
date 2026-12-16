@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
@@ -35,6 +36,9 @@ pub struct MixerApp {
     config: AppConfig,
     hotkey_status: HotkeyStatusSnapshot,
     sessions: Vec<AudioAppSession>,
+    /// UI-held volume/mute for config-only (inactive) cards that have no live WASAPI session yet.
+    inactive_volumes: HashMap<String, f32>,
+    inactive_mutes: HashMap<String, bool>,
     last_refresh: Instant,
     recording: Option<RecordingTarget>,
     manual_exe_input: String,
@@ -51,6 +55,8 @@ impl MixerApp {
             config,
             hotkey_status: HotkeyStatusSnapshot::load(),
             sessions: Vec::new(),
+            inactive_volumes: HashMap::new(),
+            inactive_mutes: HashMap::new(),
             last_refresh: Instant::now() - Duration::from_secs(10),
             recording: None,
             manual_exe_input: String::new(),
@@ -550,10 +556,77 @@ impl MixerApp {
                             self.status_is_error = false;
                             self.save_and_sync();
                         }
+
+                        let muted = self
+                            .inactive_mutes
+                            .get(&binding.exe_name)
+                            .copied()
+                            .unwrap_or(false);
+                        let (mute_label, mute_text, mute_border) = if muted {
+                            (s.muted, ACCENT_MUTED_RED, ACCENT_MUTED_RED)
+                        } else {
+                            (s.mute, TEXT_SECONDARY, BORDER_SUBTLE)
+                        };
+                        let mute_btn = egui::Button::new(
+                            RichText::new(mute_label).size(11.0).color(mute_text),
+                        )
+                        .fill(BG_CONTROL)
+                        .stroke(Stroke::new(1.0_f32, mute_border))
+                        .corner_radius(CornerRadius::same(4));
+                        if ui.add(mute_btn).clicked() {
+                            let next_muted = !muted;
+                            // WASAPI accepts SetMute on inactive sessions; remember the choice
+                            // for when the app starts playing again.
+                            if self.audio.set_mute(&binding.exe_name, next_muted).is_ok() {
+                                self.inactive_mutes
+                                    .insert(binding.exe_name.clone(), next_muted);
+                            }
+                        }
                     });
                 });
 
                 ui.add_space(5.0);
+
+                // Same volume slider as active cards; works on inactive sessions too.
+                ui.horizontal(|ui| {
+                    let mut vol = self
+                        .inactive_volumes
+                        .get(&binding.exe_name)
+                        .copied()
+                        .unwrap_or(1.0);
+                    let mut pct = (vol * 100.0).round() as u32;
+                    let slider_width = (ui.available_width() - 44.0).max(160.0);
+                    ui.spacing_mut().slider_width = slider_width;
+
+                    let slider = egui::Slider::new(&mut pct, 0..=100)
+                        .show_value(false)
+                        .trailing_fill(true);
+                    if ui.add(slider).changed() {
+                        vol = pct as f32 / 100.0;
+                        self.inactive_volumes
+                            .insert(binding.exe_name.clone(), vol);
+                        let _ = self.audio.set_volume(&binding.exe_name, vol);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{pct}%"))
+                                .size(12.0)
+                                .color(if self
+                                    .inactive_mutes
+                                    .get(&binding.exe_name)
+                                    .copied()
+                                    .unwrap_or(false)
+                                {
+                                    TEXT_MUTED
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
+                        );
+                    });
+                });
+
+                ui.add_space(6.0);
 
                 ui.columns(3, |cols| {
                     self.render_shortcut_slot(

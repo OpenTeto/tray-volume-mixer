@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
@@ -8,6 +8,9 @@ use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
     IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eMultimedia,
     eRender,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -351,6 +354,50 @@ pub fn pretty_name_from_exe(exe_name: &str) -> String {
     }
 }
 
+/// Snapshot of process id -> parent process id, used to walk process trees.
+fn parent_process_map() -> HashMap<u32, u32> {
+    let mut parents = HashMap::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return parents;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    parents
+}
+
+/// True when `pid` or one of its ancestors owns an Active audio session.
+/// Some apps (e.g. Apple Music with DRM playback) play audio from a helper process while the
+/// main process' session stays Inactive; inheriting the state keeps the card in the active list.
+fn pid_active_in_tree(pid: u32, active_pids: &HashSet<u32>, parents: &HashMap<u32, u32>) -> bool {
+    let mut current = pid;
+    for _ in 0..16 {
+        if current == 0 {
+            break;
+        }
+        if active_pids.contains(&current) {
+            return true;
+        }
+        match parents.get(&current) {
+            Some(&parent) if parent != current => current = parent,
+            _ => break,
+        }
+    }
+    false
+}
+
 unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
     let manager = unsafe { get_session_manager()? };
     let session_enum = unsafe { manager.GetSessionEnumerator() }
@@ -358,7 +405,17 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
     let count = unsafe { session_enum.GetCount() }
         .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
 
-    let mut grouped: BTreeMap<String, AudioAppSession> = BTreeMap::new();
+    struct RawSession {
+        exe_name: String,
+        display_name: String,
+        volume: f32,
+        muted: bool,
+        active: bool,
+        pid: u32,
+    }
+
+    let mut raw: Vec<RawSession> = Vec::new();
+    let mut active_pids: HashSet<u32> = HashSet::new();
 
     for i in 0..count {
         let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
@@ -379,27 +436,53 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
         };
 
         let (exe_name, display_name, _) = unsafe { resolve_session_identity(&control2) };
+        let pid = unsafe { control2.GetProcessId().unwrap_or(0) };
         let linear_vol = unsafe { simple_vol.GetMasterVolume().unwrap_or(1.0) }.clamp(0.0, 1.0);
         let volume = linear_to_perceptual(linear_vol);
         let muted = unsafe { simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
         let is_active = state == AudioSessionStateActive;
+        if is_active && pid != 0 {
+            active_pids.insert(pid);
+        }
 
-        let key = exe_name.to_ascii_lowercase();
+        raw.push(RawSession {
+            exe_name,
+            display_name,
+            volume,
+            muted,
+            active: is_active,
+            pid,
+        });
+    }
+
+    // Map inactive sessions to Active when a process in the same tree is playing audio.
+    let parents = if raw.iter().any(|r| !r.active) {
+        parent_process_map()
+    } else {
+        HashMap::new()
+    };
+
+    let mut grouped: BTreeMap<String, AudioAppSession> = BTreeMap::new();
+
+    for session in raw {
+        let is_active = session.active
+            || (session.pid != 0 && pid_active_in_tree(session.pid, &active_pids, &parents));
+        let key = session.exe_name.to_ascii_lowercase();
         grouped
             .entry(key)
             .and_modify(|entry| {
                 entry.session_count += 1;
                 if is_active && !entry.active {
                     entry.active = true;
-                    entry.volume = volume;
-                    entry.muted = muted;
+                    entry.volume = session.volume;
+                    entry.muted = session.muted;
                 }
             })
             .or_insert(AudioAppSession {
-                exe_name,
-                display_name,
-                volume,
-                muted,
+                exe_name: session.exe_name,
+                display_name: session.display_name,
+                volume: session.volume,
+                muted: session.muted,
                 active: is_active,
                 session_count: 1,
             });
