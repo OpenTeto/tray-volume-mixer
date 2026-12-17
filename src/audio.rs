@@ -6,8 +6,8 @@ use std::thread;
 use windows::Win32::Foundation::{CloseHandle, S_OK};
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eMultimedia,
-    eRender,
+    IAudioSessionEnumerator, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
+    MMDeviceEnumerator, eMultimedia, eRender,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -378,19 +378,27 @@ fn parent_process_map() -> HashMap<u32, u32> {
     parents
 }
 
-/// True when `pid` shares a process tree (ancestor or descendant link) with any active session.
-/// Some apps (e.g. Apple Music with DRM playback) play audio from a helper process — often a
-/// child, sometimes a parent — while the main process' session stays Inactive; linking the
-/// ancestor/descendant pair keeps the card active without merging unrelated apps that merely
-/// share the same root (explorer.exe).
-fn pid_linked_to_active(pid: u32, active_pids: &HashSet<u32>, parents: &HashMap<u32, u32>) -> bool {
-    // An ancestor (or the pid itself) owns an Active session.
+/// True when `pid` is in the same process tree (ancestor/descendant pair) as any pid in
+/// `other_pids`. Some apps (e.g. Apple Music with DRM playback) play audio from a helper
+/// process — often a child, sometimes a parent — while the main process' session stays
+/// Inactive; linking the ancestor/descendant pair keeps the card active (and lets the
+/// volume/mute commands reach the audible stream) without merging unrelated apps that
+/// merely share the same root (explorer.exe).
+fn pid_linked_to_any(
+    pid: u32,
+    other_pids: &HashSet<u32>,
+    parents: &HashMap<u32, u32>,
+) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // An ancestor (or the pid itself) is in `other_pids`.
     let mut current = pid;
     for _ in 0..16 {
         if current == 0 {
             break;
         }
-        if active_pids.contains(&current) {
+        if other_pids.contains(&current) {
             return true;
         }
         match parents.get(&current) {
@@ -398,9 +406,9 @@ fn pid_linked_to_active(pid: u32, active_pids: &HashSet<u32>, parents: &HashMap<
             _ => break,
         }
     }
-    // A descendant owns an Active session: walk each active pid up looking for `pid`.
-    for &active in active_pids {
-        let mut current = active;
+    // A descendant is in `other_pids`: walk each of them up looking for `pid`.
+    for &other in other_pids {
+        let mut current = other;
         for _ in 0..16 {
             match parents.get(&current) {
                 Some(&parent) if parent != current && parent != 0 => {
@@ -414,6 +422,31 @@ fn pid_linked_to_active(pid: u32, active_pids: &HashSet<u32>, parents: &HashMap<
         }
     }
     false
+}
+
+/// True when `pid` shares a process tree (ancestor or descendant link) with any active session.
+fn pid_linked_to_active(pid: u32, active_pids: &HashSet<u32>, parents: &HashMap<u32, u32>) -> bool {
+    pid_linked_to_any(pid, active_pids, parents)
+}
+
+/// Expands `matched` (pids whose process matches the requested executable) with every pid in
+/// `all_pids` that is tree-connected to a MATCHED pid. Pairwise linkage only: sharing a root
+/// such as explorer.exe is not enough.
+fn linked_pids_to_targets(
+    matched: &HashSet<u32>,
+    all_pids: &[u32],
+    parents: &HashMap<u32, u32>,
+) -> HashSet<u32> {
+    let mut linked = matched.clone();
+    for &pid in all_pids {
+        if linked.contains(&pid) {
+            continue;
+        }
+        if pid_linked_to_any(pid, matched, parents) {
+            linked.insert(pid);
+        }
+    }
+    linked
 }
 
 unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
@@ -524,19 +557,30 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
     Ok(sessions)
 }
 
-unsafe fn adjust_app_volume_com(
-    target_exe: &str,
-    delta: f32,
-) -> Result<Option<VolumeChangeResult>, String> {
-    let manager = unsafe { get_session_manager()? };
-    let session_enum = unsafe { manager.GetSessionEnumerator() }
-        .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
-    let count = unsafe { session_enum.GetCount() }
-        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
+struct MixerSession {
+    pid: u32,
+    active: bool,
+    exe_name: String,
+    display_name: String,
+    exe_path: Option<String>,
+    simple_vol: ISimpleAudioVolume,
+}
 
-    let mut matched: Vec<(ISimpleAudioVolume, String, Option<String>)> = Vec::new();
-    let mut base_volume: Option<f32> = None;
-    let mut was_muted = false;
+/// Enumerates non-expired audio sessions belonging to `target_exe`, plus every session whose
+/// process is tree-connected (ancestor or descendant pair) to a matched session's process. This
+/// is what makes volume/mute commands reach the audible DRM helper stream behind a silent main
+/// process (e.g. Apple Music). A session is never returned twice.
+unsafe fn collect_target_sessions(
+    session_enum: &IAudioSessionEnumerator,
+    target_exe: &str,
+) -> Vec<MixerSession> {
+    let count = match unsafe { session_enum.GetCount() } {
+        Ok(count) => count,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut sessions: Vec<MixerSession> = Vec::new();
+    let mut matched_pids: HashSet<u32> = HashSet::new();
 
     for i in 0..count {
         let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
@@ -551,23 +595,76 @@ unsafe fn adjust_app_volume_com(
         let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
             continue;
         };
-        let (exe_name, display_name, exe_path) = unsafe { resolve_session_identity(&control2) };
-        if !exe_name.eq_ignore_ascii_case(target_exe) {
-            continue;
-        }
         let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() else {
             continue;
         };
-
-        if base_volume.is_none() || state == AudioSessionStateActive {
-            base_volume = Some(unsafe { simple_vol.GetMasterVolume().unwrap_or(1.0) });
-            was_muted = unsafe { simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
+        let (exe_name, display_name, exe_path) = unsafe { resolve_session_identity(&control2) };
+        let pid = unsafe { control2.GetProcessId().unwrap_or(0) };
+        if pid != 0 && exe_name.eq_ignore_ascii_case(target_exe) {
+            matched_pids.insert(pid);
         }
-        matched.push((simple_vol, display_name, exe_path));
+        sessions.push(MixerSession {
+            pid,
+            active: state == AudioSessionStateActive,
+            exe_name,
+            display_name,
+            exe_path,
+            simple_vol,
+        });
     }
 
-    if matched.is_empty() {
+    if matched_pids.is_empty() {
+        // No session carries the requested exe name; keep the legacy exact-match result (empty).
+        return Vec::new();
+    }
+
+    let all_pids: Vec<u32> = sessions.iter().map(|s| s.pid).filter(|p| *p != 0).collect();
+    let parents = parent_process_map();
+    let linked = linked_pids_to_targets(&matched_pids, &all_pids, &parents);
+
+    // Deterministic order: sessions that actually carry the requested exe name come first, so
+    // callers reading `sessions[0]` always report the user's app (not a helper process) as the
+    // display name / executable path in tray notifications.
+    let mut ordered: Vec<MixerSession> = Vec::with_capacity(sessions.len());
+    let mut extras: Vec<MixerSession> = Vec::new();
+    for session in sessions {
+        if session.exe_name.eq_ignore_ascii_case(target_exe) {
+            ordered.push(session);
+        } else if session.pid != 0
+            && linked.contains(&session.pid)
+            // Pairwise process-tree link only; never pull in the shared shell root (explorer.exe).
+            && !session.exe_name.eq_ignore_ascii_case("explorer.exe")
+        {
+            extras.push(session);
+        }
+    }
+    ordered.extend(extras);
+    ordered
+}
+
+unsafe fn adjust_app_volume_com(
+    target_exe: &str,
+    delta: f32,
+) -> Result<Option<VolumeChangeResult>, String> {
+    let manager = unsafe { get_session_manager()? };
+    let session_enum = unsafe { manager.GetSessionEnumerator() }
+        .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
+
+    let sessions = unsafe { collect_target_sessions(&session_enum, target_exe) };
+    if sessions.is_empty() {
         return Ok(None);
+    }
+
+    // Prefer an Active session as the reference so relative deltas start from the audible stream.
+    let mut base_volume: Option<f32> = None;
+    let mut was_muted = false;
+    for session in &sessions {
+        if base_volume.is_none() || session.active {
+            base_volume = Some(unsafe { session.simple_vol.GetMasterVolume().unwrap_or(1.0) });
+            was_muted = unsafe {
+                session.simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false)
+            };
+        }
     }
 
     let current_linear = base_volume.unwrap_or(1.0).clamp(0.0, 1.0);
@@ -580,13 +677,13 @@ unsafe fn adjust_app_volume_com(
     let unmute = delta > 0.0 && was_muted;
     let final_muted = if unmute { false } else { was_muted };
 
-    let display_name = matched[0].1.clone();
-    let exe_path = matched.iter().find_map(|(_, _, p)| p.clone());
+    let display_name = sessions[0].display_name.clone();
+    let exe_path = sessions.iter().find_map(|s| s.exe_path.clone());
 
-    for (simple_vol, _, _) in matched {
-        let _ = unsafe { simple_vol.SetMasterVolume(new_linear, std::ptr::null()) };
+    for session in &sessions {
+        let _ = unsafe { session.simple_vol.SetMasterVolume(new_linear, std::ptr::null()) };
         if unmute {
-            let _ = unsafe { simple_vol.SetMute(false, std::ptr::null()) };
+            let _ = unsafe { session.simple_vol.SetMute(false, std::ptr::null()) };
         }
     }
 
@@ -602,53 +699,31 @@ unsafe fn toggle_app_mute_com(target_exe: &str) -> Result<Option<VolumeChangeRes
     let manager = unsafe { get_session_manager()? };
     let session_enum = unsafe { manager.GetSessionEnumerator() }
         .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
-    let count = unsafe { session_enum.GetCount() }
-        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
 
-    let mut matched: Vec<(ISimpleAudioVolume, String, Option<String>)> = Vec::new();
-    let mut base_volume: Option<f32> = None;
-    let mut was_muted = false;
-
-    for i in 0..count {
-        let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
-            continue;
-        };
-        let Ok(state) = (unsafe { control.GetState() }) else {
-            continue;
-        };
-        if state == AudioSessionStateExpired {
-            continue;
-        }
-        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
-            continue;
-        };
-        let (exe_name, display_name, exe_path) = unsafe { resolve_session_identity(&control2) };
-        if !exe_name.eq_ignore_ascii_case(target_exe) {
-            continue;
-        }
-        let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() else {
-            continue;
-        };
-
-        if base_volume.is_none() || state == AudioSessionStateActive {
-            base_volume = Some(unsafe { simple_vol.GetMasterVolume().unwrap_or(1.0) });
-            was_muted = unsafe { simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-        }
-        matched.push((simple_vol, display_name, exe_path));
+    let sessions = unsafe { collect_target_sessions(&session_enum, target_exe) };
+    if sessions.is_empty() {
+        return Ok(None);
     }
 
-    if matched.is_empty() {
-        return Ok(None);
+    let mut base_volume: Option<f32> = None;
+    let mut was_muted = false;
+    for session in &sessions {
+        if base_volume.is_none() || session.active {
+            base_volume = Some(unsafe { session.simple_vol.GetMasterVolume().unwrap_or(1.0) });
+            was_muted = unsafe {
+                session.simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false)
+            };
+        }
     }
 
     let next_muted = !was_muted;
     let linear_vol = base_volume.unwrap_or(1.0).clamp(0.0, 1.0);
     let volume = linear_to_perceptual(linear_vol);
-    let display_name = matched[0].1.clone();
-    let exe_path = matched.iter().find_map(|(_, _, p)| p.clone());
+    let display_name = sessions[0].display_name.clone();
+    let exe_path = sessions.iter().find_map(|s| s.exe_path.clone());
 
-    for (simple_vol, _, _) in matched {
-        let _ = unsafe { simple_vol.SetMute(next_muted, std::ptr::null()) };
+    for session in &sessions {
+        let _ = unsafe { session.simple_vol.SetMute(next_muted, std::ptr::null()) };
     }
 
     Ok(Some(VolumeChangeResult {
@@ -663,33 +738,17 @@ unsafe fn set_app_volume_com(target_exe: &str, volume: f32) -> Result<bool, Stri
     let manager = unsafe { get_session_manager()? };
     let session_enum = unsafe { manager.GetSessionEnumerator() }
         .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
-    let count = unsafe { session_enum.GetCount() }
-        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
 
-    let mut updated = false;
+    let sessions = unsafe { collect_target_sessions(&session_enum, target_exe) };
+    if sessions.is_empty() {
+        return Ok(false);
+    }
+
     let linear = perceptual_to_linear(volume);
-
-    for i in 0..count {
-        let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
-            continue;
-        };
-        let Ok(state) = (unsafe { control.GetState() }) else {
-            continue;
-        };
-        if state == AudioSessionStateExpired {
-            continue;
-        }
-        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
-            continue;
-        };
-        let (exe_name, _, _) = unsafe { resolve_session_identity(&control2) };
-        if !exe_name.eq_ignore_ascii_case(target_exe) {
-            continue;
-        }
-        if let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() {
-            let _ = unsafe { simple_vol.SetMasterVolume(linear, std::ptr::null()) };
-            updated = true;
-        }
+    let mut updated = false;
+    for session in &sessions {
+        let _ = unsafe { session.simple_vol.SetMasterVolume(linear, std::ptr::null()) };
+        updated = true;
     }
 
     Ok(updated)
@@ -699,32 +758,16 @@ unsafe fn set_app_mute_com(target_exe: &str, muted: bool) -> Result<bool, String
     let manager = unsafe { get_session_manager()? };
     let session_enum = unsafe { manager.GetSessionEnumerator() }
         .map_err(|e| format!("Ses oturumları listelenemedi: {e}"))?;
-    let count = unsafe { session_enum.GetCount() }
-        .map_err(|e| format!("Ses oturum sayısı alınamadı: {e}"))?;
+
+    let sessions = unsafe { collect_target_sessions(&session_enum, target_exe) };
+    if sessions.is_empty() {
+        return Ok(false);
+    }
 
     let mut updated = false;
-
-    for i in 0..count {
-        let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
-            continue;
-        };
-        let Ok(state) = (unsafe { control.GetState() }) else {
-            continue;
-        };
-        if state == AudioSessionStateExpired {
-            continue;
-        }
-        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
-            continue;
-        };
-        let (exe_name, _, _) = unsafe { resolve_session_identity(&control2) };
-        if !exe_name.eq_ignore_ascii_case(target_exe) {
-            continue;
-        }
-        if let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>() {
-            let _ = unsafe { simple_vol.SetMute(muted, std::ptr::null()) };
-            updated = true;
-        }
+    for session in &sessions {
+        let _ = unsafe { session.simple_vol.SetMute(muted, std::ptr::null()) };
+        updated = true;
     }
 
     Ok(updated)
