@@ -416,6 +416,44 @@ fn parent_process_map() -> HashMap<u32, u32> {
     parents
 }
 
+/// Returns the MSIX package family names of all running processes whose exe name matches
+/// `target_exe` (case-insensitively). Used as a fallback when a store app has no audio session
+/// of its own (e.g. AppleMusic.exe delegating audio to AMPLibraryAgent.exe).
+fn process_families_for_exe(target_exe: &str) -> HashSet<String> {
+    let mut families = HashSet::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return families;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID != 0 {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if exe_name.eq_ignore_ascii_case(target_exe) {
+                        if let Some(fam) = process_package_family(entry.th32ProcessID) {
+                            families.insert(fam);
+                        }
+                    }
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    families
+}
+
 /// True when `pid` is in the same process tree (ancestor/descendant pair) as any pid in
 /// `other_pids`. Some apps (e.g. Apple Music with DRM playback) play audio from a helper
 /// process — often a child, sometimes a parent — while the main process' session stays
@@ -677,8 +715,26 @@ unsafe fn collect_target_sessions(
     }
 
     if matched_pids.is_empty() {
-        // No session carries the requested exe name; keep the legacy exact-match result (empty).
-        return Vec::new();
+        // No session carries the requested exe name. Store apps (e.g. AppleMusic.exe) can
+        // delegate audio to a helper (AMPLibraryAgent.exe) in the same MSIX package family
+        // without keeping any session of their own, so fall back to matching by package family
+        // of any running process with `target_exe`.
+        let fallback_families = process_families_for_exe(target_exe);
+        if fallback_families.is_empty() {
+            return Vec::new();
+        }
+        return sessions
+            .into_iter()
+            .filter(|session| {
+                session.pid != 0
+                    && !session.exe_name.eq_ignore_ascii_case("explorer.exe")
+                    && session.exe_name != SYSTEM_SOUNDS_KEY
+                    && session
+                        .package_family
+                        .as_ref()
+                        .is_some_and(|fam| fallback_families.contains(fam))
+            })
+            .collect();
     }
 
     let all_pids: Vec<u32> = sessions.iter().map(|s| s.pid).filter(|p| *p != 0).collect();
