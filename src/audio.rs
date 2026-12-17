@@ -622,18 +622,24 @@ unsafe fn collect_target_sessions(
     let parents = parent_process_map();
     let linked = linked_pids_to_targets(&matched_pids, &all_pids, &parents);
 
-    sessions
-        .into_iter()
-        .filter(|s| {
-            if s.exe_name.eq_ignore_ascii_case(target_exe) {
-                return true;
-            }
+    // Deterministic order: sessions that actually carry the requested exe name come first, so
+    // callers reading `sessions[0]` always report the user's app (not a helper process) as the
+    // display name / executable path in tray notifications.
+    let mut ordered: Vec<MixerSession> = Vec::with_capacity(sessions.len());
+    let mut extras: Vec<MixerSession> = Vec::new();
+    for session in sessions {
+        if session.exe_name.eq_ignore_ascii_case(target_exe) {
+            ordered.push(session);
+        } else if session.pid != 0
+            && linked.contains(&session.pid)
             // Pairwise process-tree link only; never pull in the shared shell root (explorer.exe).
-            s.pid != 0
-                && linked.contains(&s.pid)
-                && !s.exe_name.eq_ignore_ascii_case("explorer.exe")
-        })
-        .collect()
+            && !session.exe_name.eq_ignore_ascii_case("explorer.exe")
+        {
+            extras.push(session);
+        }
+    }
+    ordered.extend(extras);
+    ordered
 }
 
 unsafe fn adjust_app_volume_com(
