@@ -126,6 +126,9 @@ impl AppBinding {
 pub struct AppConfig {
     #[serde(default)]
     pub language: Language,
+    /// Mirrors the HKCU Run entry state; registry remains the source of truth.
+    #[serde(default)]
+    pub open_at_startup: bool,
     pub step_percent: u8,
     pub apps: Vec<AppBinding>,
 }
@@ -134,6 +137,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: Language::En,
+            open_at_startup: false,
             step_percent: 5,
             apps: Vec::new(),
         }
