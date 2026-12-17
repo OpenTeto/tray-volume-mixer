@@ -24,6 +24,7 @@ pub struct Strings {
     pub system_sounds: &'static str,
     pub tray_open_settings: &'static str,
     pub tray_quit: &'static str,
+    pub open_at_startup: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -50,6 +51,7 @@ const EN: Strings = Strings {
     system_sounds: "System Sounds",
     tray_open_settings: "Open Settings",
     tray_quit: "Quit",
+    open_at_startup: "Open at startup",
 };
 
 const TR: Strings = Strings {
@@ -76,6 +78,7 @@ const TR: Strings = Strings {
     system_sounds: "Sistem Sesleri",
     tray_open_settings: "Ayarları Aç",
     tray_quit: "Çıkış",
+    open_at_startup: "Başlangıçta aç",
 };
 
 pub fn strings(lang: Language) -> &'static Strings {

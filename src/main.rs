@@ -8,6 +8,7 @@ mod hotkeys;
 mod i18n;
 mod icon;
 mod osd;
+mod startup;
 
 use std::sync::Arc;
 

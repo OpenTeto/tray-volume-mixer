@@ -8,6 +8,7 @@ use crate::config::{AppConfig, Hotkey, HotkeyStatusSnapshot};
 use crate::daemon::{WM_DAEMON_RELOAD_CONFIG, WM_DAEMON_SUSPEND_HOTKEYS, notify_daemon};
 use crate::hotkeys::{HotkeyAction, capture_hotkey_from_egui, slot_status_key};
 use crate::i18n;
+use crate::startup;
 
 // Pure neutral monochrome dark palette (no blue tints, no neon)
 const BG_CANVAS: Color32 = Color32::from_rgb(20, 20, 22);
@@ -50,6 +51,10 @@ impl MixerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, audio: AudioController, config: AppConfig) -> Self {
         apply_minimal_theme(&cc.egui_ctx);
 
+        let mut config = config;
+        // Registry is the source of truth for the startup checkbox.
+        config.open_at_startup = startup::is_enabled();
+
         let mut app = Self {
             audio,
             config,
@@ -65,7 +70,26 @@ impl MixerApp {
         };
 
         app.refresh_sessions();
+        let _ = app.config.save();
         app
+    }
+
+    fn set_open_at_startup(&mut self, enabled: bool) {
+        self.config.open_at_startup = enabled;
+        match startup::set_enabled(enabled) {
+            Ok(()) => {
+                self.status_message.clear();
+                self.status_is_error = false;
+            }
+            Err(err) => {
+                self.status_message = err;
+                self.status_is_error = true;
+            }
+        }
+        if let Err(err) = self.config.save() {
+            self.status_message = err;
+            self.status_is_error = true;
+        }
     }
 
     fn localized_app_name(&self, exe_name: &str, fallback: &str) -> String {
@@ -717,6 +741,19 @@ impl eframe::App for MixerApp {
                             TEXT_MUTED
                         };
                         ui.label(RichText::new(right_text).size(11.5).color(color));
+
+                        ui.add_space(8.0);
+
+                        let mut open_at_startup = self.config.open_at_startup;
+                        let checkbox = ui.checkbox(
+                            &mut open_at_startup,
+                            RichText::new(s.open_at_startup)
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        if checkbox.changed() {
+                            self.set_open_at_startup(open_at_startup);
+                        }
                     });
                 });
             });
