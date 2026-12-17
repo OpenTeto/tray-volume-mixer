@@ -3,12 +3,13 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
-use windows::Win32::Foundation::{CloseHandle, S_OK};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, S_OK};
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
     IAudioSessionEnumerator, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
     MMDeviceEnumerator, eMultimedia, eRender,
 };
+use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -299,6 +300,43 @@ unsafe fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
     result
 }
 
+/// Returns the lowercase MSIX package-family name of `pid` when the process belongs to a
+/// packaged (Store/MSIX) app, e.g. Apple Music. Packaged apps often start their audible DRM
+/// playback helper through a broker, which breaks the parent/child process chain; matching
+/// sessions by package family still links them to the main app's card and volume commands.
+/// Non-packaged processes fail the probe cheaply and yield `None`.
+fn process_package_family(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let result = (|| {
+        let mut len: u32 = 0;
+        // Probe: expect ERROR_MORE_DATA with the character count (including NUL).
+        let _ = unsafe { GetPackageFamilyName(handle, &mut len, None) };
+        if len < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let mut len2: u32 = len;
+        let status =
+            unsafe { GetPackageFamilyName(handle, &mut len2, Some(PWSTR(buf.as_mut_ptr()))) };
+        if status != ERROR_SUCCESS || len2 < 2 {
+            return None;
+        }
+        let family = String::from_utf16_lossy(&buf[..(len2 as usize) - 1])
+            .trim()
+            .to_ascii_lowercase();
+        if family.is_empty() {
+            None
+        } else {
+            Some(family)
+        }
+    })();
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
 fn query_process_exe_info(pid: u32) -> Option<(String, String)> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -463,10 +501,12 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
         muted: bool,
         active: bool,
         pid: u32,
+        package_family: Option<String>,
     }
 
     let mut raw: Vec<RawSession> = Vec::new();
     let mut active_pids: HashSet<u32> = HashSet::new();
+    let mut active_families: HashSet<String> = HashSet::new();
 
     for i in 0..count {
         let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
@@ -488,12 +528,18 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
 
         let (exe_name, display_name, _) = unsafe { resolve_session_identity(&control2) };
         let pid = unsafe { control2.GetProcessId().unwrap_or(0) };
+        let package_family = process_package_family(pid);
         let linear_vol = unsafe { simple_vol.GetMasterVolume().unwrap_or(1.0) }.clamp(0.0, 1.0);
         let volume = linear_to_perceptual(linear_vol);
         let muted = unsafe { simple_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
         let is_active = state == AudioSessionStateActive;
-        if is_active && pid != 0 {
-            active_pids.insert(pid);
+        if is_active {
+            if pid != 0 {
+                active_pids.insert(pid);
+            }
+            if let Some(ref fam) = package_family {
+                active_families.insert(fam.clone());
+            }
         }
 
         raw.push(RawSession {
@@ -503,6 +549,7 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
             muted,
             active: is_active,
             pid,
+            package_family,
         });
     }
 
@@ -517,8 +564,15 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
     let mut grouped: BTreeMap<String, AudioAppSession> = BTreeMap::new();
 
     for session in raw {
-        let is_active = session.active
-            || (session.pid != 0 && pid_linked_to_active(session.pid, &active_pids, &parents));
+        let tree_active =
+            session.pid != 0 && pid_linked_to_active(session.pid, &active_pids, &parents);
+        let family_active = !session.exe_name.eq_ignore_ascii_case("explorer.exe")
+            && session.exe_name != SYSTEM_SOUNDS_KEY
+            && session
+                .package_family
+                .as_ref()
+                .is_some_and(|fam| active_families.contains(fam));
+        let is_active = session.active || tree_active || family_active;
         let key = session.exe_name.to_ascii_lowercase();
         grouped
             .entry(key)
@@ -563,6 +617,7 @@ struct MixerSession {
     exe_name: String,
     display_name: String,
     exe_path: Option<String>,
+    package_family: Option<String>,
     simple_vol: ISimpleAudioVolume,
 }
 
@@ -581,6 +636,7 @@ unsafe fn collect_target_sessions(
 
     let mut sessions: Vec<MixerSession> = Vec::new();
     let mut matched_pids: HashSet<u32> = HashSet::new();
+    let mut target_families: HashSet<String> = HashSet::new();
 
     for i in 0..count {
         let Ok(control) = (unsafe { session_enum.GetSession(i) }) else {
@@ -600,8 +656,14 @@ unsafe fn collect_target_sessions(
         };
         let (exe_name, display_name, exe_path) = unsafe { resolve_session_identity(&control2) };
         let pid = unsafe { control2.GetProcessId().unwrap_or(0) };
-        if pid != 0 && exe_name.eq_ignore_ascii_case(target_exe) {
-            matched_pids.insert(pid);
+        let package_family = process_package_family(pid);
+        if exe_name.eq_ignore_ascii_case(target_exe) {
+            if pid != 0 {
+                matched_pids.insert(pid);
+            }
+            if let Some(ref fam) = package_family {
+                target_families.insert(fam.clone());
+            }
         }
         sessions.push(MixerSession {
             pid,
@@ -609,6 +671,7 @@ unsafe fn collect_target_sessions(
             exe_name,
             display_name,
             exe_path,
+            package_family,
             simple_vol,
         });
     }
@@ -631,11 +694,19 @@ unsafe fn collect_target_sessions(
         if session.exe_name.eq_ignore_ascii_case(target_exe) {
             ordered.push(session);
         } else if session.pid != 0
-            && linked.contains(&session.pid)
-            // Pairwise process-tree link only; never pull in the shared shell root (explorer.exe).
+            // Never pull in the shared shell root (explorer.exe) or system sounds.
             && !session.exe_name.eq_ignore_ascii_case("explorer.exe")
+            && session.exe_name != SYSTEM_SOUNDS_KEY
         {
-            extras.push(session);
+            let tree_linked = linked.contains(&session.pid);
+            let family_linked = !tree_linked
+                && session
+                    .package_family
+                    .as_ref()
+                    .is_some_and(|fam| target_families.contains(fam));
+            if tree_linked || family_linked {
+                extras.push(session);
+            }
         }
     }
     ordered.extend(extras);
