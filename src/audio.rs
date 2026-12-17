@@ -59,6 +59,7 @@ pub struct AudioAppSession {
     pub muted: bool,
     pub active: bool,
     pub session_count: usize,
+    pub package_family: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -419,7 +420,7 @@ fn parent_process_map() -> HashMap<u32, u32> {
 /// Returns the MSIX package family names of all running processes whose exe name matches
 /// `target_exe` (case-insensitively). Used as a fallback when a store app has no audio session
 /// of its own (e.g. AppleMusic.exe delegating audio to AMPLibraryAgent.exe).
-fn process_families_for_exe(target_exe: &str) -> HashSet<String> {
+pub(crate) fn process_families_for_exe(target_exe: &str) -> HashSet<String> {
     let mut families = HashSet::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -616,6 +617,9 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
             .entry(key)
             .and_modify(|entry| {
                 entry.session_count += 1;
+                if entry.package_family.is_none() {
+                    entry.package_family = session.package_family.clone();
+                }
                 if is_active && !entry.active {
                     entry.active = true;
                     entry.volume = session.volume;
@@ -629,6 +633,7 @@ unsafe fn list_audio_sessions_com() -> Result<Vec<AudioAppSession>, String> {
                 muted: session.muted,
                 active: is_active,
                 session_count: 1,
+                package_family: session.package_family,
             });
     }
 

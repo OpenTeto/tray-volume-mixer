@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
-use crate::audio::{AudioAppSession, AudioController, SYSTEM_SOUNDS_KEY, pretty_name_from_exe};
-use crate::config::{AppConfig, Hotkey, HotkeyStatusSnapshot};
+use crate::audio::{
+    AudioAppSession, AudioController, SYSTEM_SOUNDS_KEY, pretty_name_from_exe,
+    process_families_for_exe,
+};
+use crate::config::{AppBinding, AppConfig, Hotkey, HotkeyStatusSnapshot};
 use crate::daemon::{WM_DAEMON_RELOAD_CONFIG, WM_DAEMON_SUSPEND_HOTKEYS, notify_daemon};
 use crate::hotkeys::{HotkeyAction, capture_hotkey_from_egui, slot_status_key};
 use crate::i18n;
@@ -431,10 +434,22 @@ impl MixerApp {
     }
 
     fn render_active_session_card(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let exe_name = self.sessions[idx].exe_name.clone();
+        let display_name = self.sessions[idx].display_name.clone();
+        self.render_active_session_card_for(ui, idx, &exe_name, &display_name);
+    }
+
+    fn render_active_session_card_for(
+        &mut self,
+        ui: &mut egui::Ui,
+        idx: usize,
+        target_exe: &str,
+        raw_display_name: &str,
+    ) {
         let s = i18n::strings(self.config.language);
         let session = self.sessions[idx].clone();
-        let display_name = self.localized_app_name(&session.exe_name, &session.display_name);
-        let binding = self.config.get_binding(&session.exe_name).cloned();
+        let display_name = self.localized_app_name(target_exe, raw_display_name);
+        let binding = self.config.get_binding(target_exe).cloned();
         let vol_down = binding.as_ref().and_then(|b| b.vol_down.clone());
         let vol_up = binding.as_ref().and_then(|b| b.vol_up.clone());
         let vol_mute = binding.as_ref().and_then(|b| b.mute.clone());
@@ -453,9 +468,9 @@ impl MixerApp {
                             .color(TEXT_PRIMARY),
                     );
 
-                    if session.exe_name != SYSTEM_SOUNDS_KEY {
+                    if target_exe != SYSTEM_SOUNDS_KEY {
                         ui.label(
-                            RichText::new(&session.exe_name)
+                            RichText::new(target_exe)
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
@@ -476,7 +491,7 @@ impl MixerApp {
 
                         if ui.add(mute_btn).clicked() {
                             let next_muted = !session.muted;
-                            if self.audio.set_mute(&session.exe_name, next_muted).is_ok() {
+                            if self.audio.set_mute(target_exe, next_muted).is_ok() {
                                 self.sessions[idx].muted = next_muted;
                             }
                         }
@@ -496,7 +511,7 @@ impl MixerApp {
                     if ui.add(slider).changed() {
                         let new_vol = pct as f32 / 100.0;
                         self.sessions[idx].volume = new_vol;
-                        let _ = self.audio.set_volume(&session.exe_name, new_vol);
+                        let _ = self.audio.set_volume(target_exe, new_vol);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -517,21 +532,21 @@ impl MixerApp {
                 ui.columns(3, |cols| {
                     self.render_shortcut_slot(
                         &mut cols[0],
-                        &session.exe_name,
+                        target_exe,
                         &display_name,
                         HotkeyAction::VolumeDown,
                         vol_down,
                     );
                     self.render_shortcut_slot(
                         &mut cols[1],
-                        &session.exe_name,
+                        target_exe,
                         &display_name,
                         HotkeyAction::VolumeUp,
                         vol_up,
                     );
                     self.render_shortcut_slot(
                         &mut cols[2],
-                        &session.exe_name,
+                        target_exe,
                         &display_name,
                         HotkeyAction::ToggleMute,
                         vol_mute,
@@ -768,6 +783,12 @@ impl eframe::App for MixerApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let resolution = resolve_binding_sessions(
+                            &self.sessions,
+                            &self.config.apps,
+                            process_families_for_exe,
+                        );
+
                         if self.sessions.is_empty() {
                             ui.add_space(24.0);
                             ui.vertical_centered(|ui| {
@@ -785,25 +806,25 @@ impl eframe::App for MixerApp {
                             });
                         } else {
                             for idx in 0..self.sessions.len() {
+                                if resolution.absorbed_session_indices.contains(&idx) {
+                                    continue;
+                                }
                                 self.render_active_session_card(ui, idx);
+                                ui.add_space(7.0);
+                            }
+                            for (binding_exe, helper_idx) in &resolution.absorbed_bindings {
+                                let raw_name = pretty_name_from_exe(binding_exe);
+                                self.render_active_session_card_for(
+                                    ui,
+                                    *helper_idx,
+                                    binding_exe,
+                                    &raw_name,
+                                );
                                 ui.add_space(7.0);
                             }
                         }
 
-                        let inactive_exes: Vec<String> = self
-                            .config
-                            .apps
-                            .iter()
-                            .filter(|b| {
-                                !self
-                                    .sessions
-                                    .iter()
-                                    .any(|s| s.exe_name.eq_ignore_ascii_case(&b.exe_name))
-                            })
-                            .map(|b| b.exe_name.clone())
-                            .collect();
-
-                        if !inactive_exes.is_empty() {
+                        if !resolution.inactive_exes.is_empty() {
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new(s.inactive_section)
@@ -812,7 +833,7 @@ impl eframe::App for MixerApp {
                             );
                             ui.add_space(4.0);
 
-                            for exe in inactive_exes {
+                            for exe in resolution.inactive_exes {
                                 self.render_inactive_saved_card(ui, exe);
                                 ui.add_space(7.0);
                             }
@@ -856,4 +877,133 @@ fn apply_minimal_theme(ctx: &egui::Context) {
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_WHITE);
 
     ctx.set_visuals(visuals);
+}
+
+struct BindingResolution {
+    absorbed_bindings: Vec<(String, usize)>,
+    absorbed_session_indices: HashSet<usize>,
+    inactive_exes: Vec<String>,
+}
+
+/// Resolves saved bindings that have no direct audio session against running
+/// helper sessions sharing the same MSIX package family.
+fn resolve_binding_sessions<F>(
+    sessions: &[AudioAppSession],
+    bindings: &[AppBinding],
+    mut families_for_exe: F,
+) -> BindingResolution
+where
+    F: FnMut(&str) -> HashSet<String>,
+{
+    let mut absorbed_bindings = Vec::new();
+    let mut absorbed_session_indices = HashSet::new();
+    let mut inactive_exes = Vec::new();
+
+    for binding in bindings {
+        let has_direct = sessions
+            .iter()
+            .any(|s| s.exe_name.eq_ignore_ascii_case(&binding.exe_name));
+        if has_direct {
+            continue;
+        }
+
+        let fams = families_for_exe(&binding.exe_name);
+        let helper_idx = if fams.is_empty() {
+            None
+        } else {
+            sessions.iter().position(|s| {
+                s.package_family
+                    .as_ref()
+                    .is_some_and(|fam| fams.contains(fam))
+            })
+        };
+
+        if let Some(idx) = helper_idx {
+            absorbed_bindings.push((binding.exe_name.clone(), idx));
+            absorbed_session_indices.insert(idx);
+        } else {
+            inactive_exes.push(binding.exe_name.clone());
+        }
+    }
+
+    BindingResolution {
+        absorbed_bindings,
+        absorbed_session_indices,
+        inactive_exes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_session(exe: &str, family: Option<&str>) -> AudioAppSession {
+        AudioAppSession {
+            exe_name: exe.to_string(),
+            display_name: exe.to_string(),
+            volume: 0.5,
+            muted: false,
+            active: true,
+            session_count: 1,
+            package_family: family.map(str::to_string),
+        }
+    }
+
+    fn make_binding(exe: &str) -> AppBinding {
+        AppBinding {
+            exe_name: exe.to_string(),
+            display_name: exe.to_string(),
+            vol_down: None,
+            vol_up: None,
+            mute: None,
+        }
+    }
+
+    #[test]
+    fn binding_absorbs_same_family_helper_session() {
+        let sessions = vec![make_session(
+            "AMPLibraryAgent.exe",
+            Some("AppleInc.AppleMusicWin_nzyj5cx40ttqa"),
+        )];
+        let bindings = vec![make_binding("AppleMusic.exe")];
+
+        let res = resolve_binding_sessions(&sessions, &bindings, |exe| {
+            let mut set = HashSet::new();
+            if exe.eq_ignore_ascii_case("AppleMusic.exe") {
+                set.insert("AppleInc.AppleMusicWin_nzyj5cx40ttqa".to_string());
+            }
+            set
+        });
+
+        assert_eq!(res.absorbed_bindings, vec![("AppleMusic.exe".to_string(), 0)]);
+        assert!(res.absorbed_session_indices.contains(&0));
+        assert!(res.inactive_exes.is_empty());
+    }
+
+    #[test]
+    fn binding_with_direct_session_does_not_absorb() {
+        let sessions = vec![make_session("spotify.exe", None)];
+        let bindings = vec![make_binding("spotify.exe")];
+
+        let res = resolve_binding_sessions(&sessions, &bindings, |_| HashSet::new());
+
+        assert!(res.absorbed_bindings.is_empty());
+        assert!(res.absorbed_session_indices.is_empty());
+        assert!(res.inactive_exes.is_empty());
+    }
+
+    #[test]
+    fn non_running_binding_leaves_helper_unabsorbed_and_stays_inactive() {
+        let sessions = vec![make_session(
+            "AMPLibraryAgent.exe",
+            Some("AppleInc.AppleMusicWin_nzyj5cx40ttqa"),
+        )];
+        let bindings = vec![make_binding("AppleMusic.exe")];
+
+        let res = resolve_binding_sessions(&sessions, &bindings, |_| HashSet::new());
+
+        assert!(res.absorbed_bindings.is_empty());
+        assert!(res.absorbed_session_indices.is_empty());
+        assert_eq!(res.inactive_exes, vec!["AppleMusic.exe".to_string()]);
+    }
 }
